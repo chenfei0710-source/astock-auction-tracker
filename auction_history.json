@@ -1,13 +1,5 @@
 [
   {
-    "date": "2026-10-19",
-    "sh_auction_yi": 59.34,
-    "cyb_auction_yi": 33.07,
-    "sh_close": 3730.92,
-    "sh_pct_chg": 0.39,
-    "market_amount_wan": 1.44
-  },
-  {
     "date": "2026-10-20",
     "sh_auction_yi": 54.68,
     "cyb_auction_yi": 28.14,
@@ -238,5 +230,10 @@
     "sh_close": 3606.49,
     "sh_pct_chg": 3.73,
     "market_amount_wan": 2.0
+  },
+  {
+    "date": "2026-11-30",
+    "sh_auction_yi": 130.31,
+    "cyb_auction_yi": 75.66
   }
 ]
