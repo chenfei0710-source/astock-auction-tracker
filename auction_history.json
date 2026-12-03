@@ -234,6 +234,9 @@
   {
     "date": "2026-12-03",
     "sh_auction_yi": 62.34,
-    "cyb_auction_yi": 36.5
+    "cyb_auction_yi": 36.5,
+    "sh_close": 3664.02,
+    "sh_pct_chg": -0.1,
+    "market_amount_wan": 1.63
   }
 ]
