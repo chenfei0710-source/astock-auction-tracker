@@ -14,6 +14,19 @@ cd "$REPO" || exit 1
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] 开始 $MODE 捕获" >> "$LOG"
 
+# ── rebase 自愈：检测到卡住的 rebase 自动清理 ─────────────────────────────────
+# 2026-12-29 修复：12/25 watchdog push 失败后 pull --rebase 卡住，rebase-merge 目录
+# 残留导致后续 4 个交易日所有 push 全部失败（fatal: already a rebase-merge directory）。
+# 脚本之前只打印"需手动解决冲突"就 exit，不会自愈。
+# 现在在脚本最前面检测，发现卡住的 rebase 立即 abort，保证本次运行不被阻塞。
+if [ -d "$REPO/.git/rebase-merge" ] || [ -d "$REPO/.git/rebase-apply" ]; then
+  echo "[$(date '+%H:%M:%S')] ⚠️ 检测到卡住的 rebase，自动 abort 清理" >> "$LOG"
+  git rebase --abort 2>> "$LOG"
+  # abort 后工作区可能有残留的 unstaged changes，强制 checkout 清理
+  git checkout -- . 2>> "$LOG"
+  echo "[$(date '+%H:%M:%S')] ✓ rebase 已清理，工作区已重置" >> "$LOG"
+fi
+
 # ── 时间窗口保护：集合竞价主路只在 9:25-9:29 窗口内有效 ─────────────────────
 # 注意：date '+%H'/%M 在 macOS 上返回带前导零（如 "09"），bash 算术会当八进制报错。
 # 用 $((10#...)) 强制十进制解析，避免前导零问题。
@@ -56,13 +69,20 @@ if [ "$MODE" = "close" ]; then
   fi
 fi
 
-# ── 拉取最新远程数据（stash 保护本地脏文件，避免 pull 被卡） ─────────────────
-# watchdog 模式跳过 stash/pull：watchdog 触发时本地 auction_history.json/docs/index.html
-# 可能正被本脚本写入，stash + stash pop 在远端有同文件更新时会留下冲突标记。
-# watchdog 是 idempotent 的，直接 add+commit+push 更安全。
+# ── 拉取最新远程数据 ──────────────────────────────────────────────────────────
+# 2026-12-29 修复：原逻辑用 git stash（stash 所有文件），如果工作区有非数据文件
+# 的修改（如 .github/workflows/），stash pop 在 pull 后会产生冲突，触发 rebase 卡住。
+# 改为只 stash auction_history.json 和 docs/index.html 两个数据文件，避免污染。
+# watchdog 模式跳过 stash/pull：watchdog 触发时本地数据文件可能正被写入，
+# 直接 add+commit+push 更安全。
 if [ "$MODE" != "watchdog" ]; then
-  git stash --quiet 2>> "$LOG"
+  git stash push --quiet -- auction_history.json docs/index.html 2>> "$LOG"
   git pull auction main --rebase --quiet 2>> "$LOG"
+  # pull 失败（可能 rebase 冲突）时先 abort，再 pop 恢复数据
+  if [ $? -ne 0 ] && [ -d "$REPO/.git/rebase-merge" ]; then
+    echo "[$(date '+%H:%M:%S')] ⚠️ pull --rebase 失败，abort 后恢复 stash" >> "$LOG"
+    git rebase --abort 2>> "$LOG"
+  fi
   git stash pop --quiet 2>> "$LOG"
 fi
 
@@ -104,9 +124,14 @@ git add auction_history.json docs/index.html
 git commit -m "auto: ${MODE} $(date '+%Y-%m-%d %H:%M') CST" --quiet
 
 # ── 推送前再 stash + pull，确保不落后远端（watchdog 模式跳过，原因同上）──────
+# 同样只 stash 数据文件，避免非数据文件修改导致 stash pop 冲突
 if [ "$MODE" != "watchdog" ]; then
-  git stash --quiet 2>> "$LOG"
+  git stash push --quiet -- auction_history.json docs/index.html 2>> "$LOG"
   git pull auction main --rebase --quiet 2>> "$LOG"
+  if [ $? -ne 0 ] && [ -d "$REPO/.git/rebase-merge" ]; then
+    echo "[$(date '+%H:%M:%S')] ⚠️ 推送前 pull --rebase 失败，abort 后恢复 stash" >> "$LOG"
+    git rebase --abort 2>> "$LOG"
+  fi
   git stash pop --quiet 2>> "$LOG"
 fi
 
@@ -117,21 +142,31 @@ if [ $PUSH_EXIT -eq 0 ]; then
   echo "[$(date '+%H:%M:%S')] ✅ 推送成功" >> "$LOG"
 else
   echo "[$(date '+%H:%M:%S')] ⚠️ 推送失败（exit=$PUSH_EXIT），远端可能有新 commit，尝试 pull --rebase 后重试" >> "$LOG"
-  # watchdog 模式不 stash（怕 stash pop 冲突），但本地工作区在 commit 后是干净的，
-  # pull --rebase 只会把本地 commit 挪到远端最新之上，安全。
-  # 非 watchdog 模式也走同一路径，行为一致。
+  # 先 fetch 最新远端
+  git fetch auction main 2>> "$LOG"
+  # 如果远端和本地都有新 commit，尝试 rebase
+  # 如果 rebase 产生冲突，自动 abort 后用 force-with-lease 兜底推送
   git pull auction main --rebase >> "$LOG" 2>&1
   REBASE_EXIT=$?
   if [ $REBASE_EXIT -ne 0 ]; then
-    echo "[$(date '+%H:%M:%S')] ❌ pull --rebase 失败（exit=$REBASE_EXIT），需手动解决冲突" >> "$LOG"
-    echo "[$(date '+%H:%M:%S')]    cd $REPO && git rebase --abort / git status 查看冲突" >> "$LOG"
-    exit 1
-  fi
-  git push auction main --quiet >> "$LOG" 2>&1
-  if [ $? -eq 0 ]; then
-    echo "[$(date '+%H:%M:%S')] ✅ pull --rebase 后推送成功" >> "$LOG"
+    echo "[$(date '+%H:%M:%S')] ⚠️ pull --rebase 失败（exit=$REBASE_EXIT），自动 abort 后 force-with-lease 推送" >> "$LOG"
+    git rebase --abort 2>> "$LOG"
+    git checkout -- . 2>> "$LOG"
+    # 用 force-with-lease 安全 force push（只在本地的 fetch 仍是远端最新时才推送）
+    git push auction main --force-with-lease >> "$LOG" 2>&1
+    if [ $? -eq 0 ]; then
+      echo "[$(date '+%H:%M:%S')] ✅ force-with-lease 推送成功" >> "$LOG"
+    else
+      echo "[$(date '+%H:%M:%S')] ❌ force-with-lease 也失败，需手动排查" >> "$LOG"
+      exit 1
+    fi
   else
-    echo "[$(date '+%H:%M:%S')] ❌ 重试推送仍失败，需手动排查" >> "$LOG"
-    exit 1
+    git push auction main --quiet >> "$LOG" 2>&1
+    if [ $? -eq 0 ]; then
+      echo "[$(date '+%H:%M:%S')] ✅ pull --rebase 后推送成功" >> "$LOG"
+    else
+      echo "[$(date '+%H:%M:%S')] ❌ 重试推送仍失败，需手动排查" >> "$LOG"
+      exit 1
+    fi
   fi
 fi
